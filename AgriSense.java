@@ -1,10 +1,17 @@
+import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.sql.*;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.PBEKeySpec;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 
 // ================= MAIN JAVA APPLICATION =================
 
@@ -66,6 +73,187 @@ public class AgriSense {
         return DriverManager.getConnection(DB);
     }
 
+    static final SecureRandom SECURE_RANDOM = new SecureRandom();
+    static final Base64.Encoder BASE64_URL = Base64.getUrlEncoder().withoutPadding();
+    static final int PASSWORD_ITERATIONS = 600_000;
+    static final long SESSION_DURATION_SECONDS = 12 * 60 * 60;
+    static final long LOGIN_WINDOW_MILLIS = 15 * 60 * 1000L;
+    static final int MAX_LOGIN_FAILURES = 5;
+    static final Map<String, LoginAttempt> LOGIN_ATTEMPTS = new ConcurrentHashMap<>();
+
+    static final class LoginAttempt {
+        final int failures;
+        final long windowStarted;
+        final long lockedUntil;
+
+        LoginAttempt(int failures, long windowStarted, long lockedUntil) {
+            this.failures = failures;
+            this.windowStarted = windowStarted;
+            this.lockedUntil = lockedUntil;
+        }
+    }
+
+    static final class Account {
+        final String username;
+        final String salt;
+        final String passwordHash;
+
+        Account(String username, String salt, String passwordHash) {
+            this.username = username;
+            this.salt = salt;
+            this.passwordHash = passwordHash;
+        }
+    }
+
+    static String derivePasswordHash(String password, byte[] salt)
+            throws GeneralSecurityException {
+        char[] passwordChars = password.toCharArray();
+        PBEKeySpec spec = new PBEKeySpec(
+            passwordChars, salt, PASSWORD_ITERATIONS, 256
+        );
+        try {
+            byte[] derived = SecretKeyFactory
+                .getInstance("PBKDF2WithHmacSHA256")
+                .generateSecret(spec)
+                .getEncoded();
+            return Base64.getEncoder().encodeToString(derived);
+        } finally {
+            spec.clearPassword();
+            Arrays.fill(passwordChars, '\0');
+        }
+    }
+
+    static boolean passwordMatches(String password, String saltText,
+                                   String expectedHash)
+            throws GeneralSecurityException {
+        byte[] salt = Base64.getDecoder().decode(saltText);
+        byte[] expected = Base64.getDecoder().decode(expectedHash);
+        byte[] actual = Base64.getDecoder().decode(
+            derivePasswordHash(password, salt)
+        );
+        return MessageDigest.isEqual(expected, actual);
+    }
+
+    static boolean adminAccountExists() throws SQLException {
+        try (Connection con = connect();
+             Statement st = con.createStatement();
+             ResultSet rs = st.executeQuery("SELECT 1 FROM auth_users WHERE id=1")) {
+            return rs.next();
+        }
+    }
+
+    static String sessionToken(HttpExchange ex) {
+        String cookieHeader = ex.getRequestHeaders().getFirst("Cookie");
+        if (cookieHeader == null) return null;
+        for (String cookie : cookieHeader.split(";")) {
+            String[] pair = cookie.trim().split("=", 2);
+            if (pair.length == 2 && "AGRI_SESSION".equals(pair[0])) {
+                return pair[1];
+            }
+        }
+        return null;
+    }
+
+    static String hashSessionToken(String token) throws GeneralSecurityException {
+        byte[] hash = MessageDigest.getInstance("SHA-256")
+            .digest(token.getBytes(StandardCharsets.US_ASCII));
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(hash);
+    }
+
+    static String authenticatedUsername(HttpExchange ex)
+            throws SQLException, GeneralSecurityException {
+        String token = sessionToken(ex);
+        if (token == null || !token.matches("[A-Za-z0-9_-]{43}")) return null;
+        try (Connection con = connect();
+             PreparedStatement ps = con.prepareStatement(
+                 "SELECT username FROM auth_sessions WHERE token_hash=? AND expires_at>?")) {
+            ps.setString(1, hashSessionToken(token));
+            ps.setLong(2, System.currentTimeMillis() / 1000);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getString("username") : null;
+            }
+        }
+    }
+
+    static void setSessionCookie(HttpExchange ex, String token, long maxAge) {
+        String forwardedProto = ex.getRequestHeaders().getFirst("X-Forwarded-Proto");
+        String publicProto = forwardedProto == null ? ""
+            : forwardedProto.split(",", 2)[0].trim();
+        boolean secure = "https".equalsIgnoreCase(publicProto);
+        String sameSite = secure ? "None" : "Lax";
+        String cookie = "AGRI_SESSION=" + token + "; Path=/; Max-Age=" + maxAge
+            + "; HttpOnly; SameSite=" + sameSite;
+        if (secure) cookie += "; Secure";
+        ex.getResponseHeaders().add("Set-Cookie", cookie);
+    }
+
+    static void createSession(HttpExchange ex, String username)
+            throws SQLException, GeneralSecurityException {
+        byte[] tokenBytes = new byte[32];
+        SECURE_RANDOM.nextBytes(tokenBytes);
+        String token = BASE64_URL.encodeToString(tokenBytes);
+        long now = System.currentTimeMillis() / 1000;
+        long expiresAt = now + SESSION_DURATION_SECONDS;
+        try (Connection con = connect()) {
+            try (PreparedStatement cleanup = con.prepareStatement(
+                    "DELETE FROM auth_sessions WHERE expires_at<=?")) {
+                cleanup.setLong(1, now);
+                cleanup.executeUpdate();
+            }
+            try (PreparedStatement insert = con.prepareStatement(
+                    "INSERT INTO auth_sessions(token_hash, username, expires_at) VALUES(?,?,?)")) {
+                insert.setString(1, hashSessionToken(token));
+                insert.setString(2, username);
+                insert.setLong(3, expiresAt);
+                insert.executeUpdate();
+            }
+        }
+        setSessionCookie(ex, token, SESSION_DURATION_SECONDS);
+    }
+
+    static void revokeSession(HttpExchange ex)
+            throws SQLException, GeneralSecurityException {
+        String token = sessionToken(ex);
+        if (token != null && token.matches("[A-Za-z0-9_-]{43}")) {
+            try (Connection con = connect();
+                 PreparedStatement ps = con.prepareStatement(
+                     "DELETE FROM auth_sessions WHERE token_hash=?")) {
+                ps.setString(1, hashSessionToken(token));
+                ps.executeUpdate();
+            }
+        }
+        setSessionCookie(ex, "", 0);
+    }
+
+    static String clientKey(HttpExchange ex) {
+        InetSocketAddress remote = ex.getRemoteAddress();
+        return remote == null ? "unknown" : remote.getAddress().getHostAddress();
+    }
+
+    static boolean isLoginBlocked(String key) {
+        LoginAttempt attempt = LOGIN_ATTEMPTS.get(key);
+        return attempt != null && attempt.lockedUntil > System.currentTimeMillis();
+    }
+
+    static void noteFailedLogin(String key) {
+        long now = System.currentTimeMillis();
+        LOGIN_ATTEMPTS.compute(key, (ignored, previous) -> {
+            if (previous == null || now - previous.windowStarted > LOGIN_WINDOW_MILLIS) {
+                return new LoginAttempt(1, now, 0);
+            }
+            int failures = previous.failures + 1;
+            long lockedUntil = failures >= MAX_LOGIN_FAILURES
+                ? now + LOGIN_WINDOW_MILLIS : 0;
+            return new LoginAttempt(failures, previous.windowStarted, lockedUntil);
+        });
+    }
+
+    static boolean isCrossSiteRequest(HttpExchange ex) {
+        return "cross-site".equalsIgnoreCase(
+            ex.getRequestHeaders().getFirst("Sec-Fetch-Site")
+        );
+    }
+
     static void createDatabase() {
         String[] tables = {
             "CREATE TABLE IF NOT EXISTS farmers (" +
@@ -110,7 +298,17 @@ public class AgriSense {
             "CREATE TABLE IF NOT EXISTS sensor_readings (" +
             "id INTEGER PRIMARY KEY AUTOINCREMENT," +
             "field_name TEXT, ph REAL, temperature REAL," +
-            "water_level REAL, recorded_at TEXT DEFAULT CURRENT_TIMESTAMP)"
+            "water_level REAL, recorded_at TEXT DEFAULT CURRENT_TIMESTAMP)",
+
+            "CREATE TABLE IF NOT EXISTS auth_users (" +
+            "id INTEGER PRIMARY KEY CHECK(id=1)," +
+            "username TEXT NOT NULL COLLATE NOCASE UNIQUE," +
+            "password_salt TEXT NOT NULL, password_hash TEXT NOT NULL," +
+            "created_at TEXT DEFAULT CURRENT_TIMESTAMP)",
+
+            "CREATE TABLE IF NOT EXISTS auth_sessions (" +
+            "token_hash TEXT PRIMARY KEY, username TEXT NOT NULL," +
+            "expires_at INTEGER NOT NULL)"
         };
 
         try (Connection con = connect();
@@ -363,10 +561,11 @@ public class AgriSense {
     // ================= HTTP REQUEST HANDLING =================
 
     static Map<String, String> readForm(HttpExchange ex) throws IOException {
-        String body = new String(
-            ex.getRequestBody().readAllBytes(),
-            StandardCharsets.UTF_8
-        );
+        byte[] requestBody = ex.getRequestBody().readNBytes(16_385);
+        if (requestBody.length > 16_384) {
+            throw new IllegalArgumentException("Form submission is too large.");
+        }
+        String body = new String(requestBody, StandardCharsets.UTF_8);
 
         Map<String, String> data = new HashMap<>();
 
@@ -387,16 +586,144 @@ public class AgriSense {
     static void send(HttpExchange ex, int status,
                      String response, String type) throws IOException {
         byte[] bytes = response.getBytes(StandardCharsets.UTF_8);
-
-        ex.getResponseHeaders().set(
-            "Content-Type", type + "; charset=UTF-8"
-        );
-        ex.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+        Headers headers = ex.getResponseHeaders();
+        headers.set("Content-Type", type + "; charset=UTF-8");
+        headers.set("Cache-Control", "no-store");
+        headers.set("X-Content-Type-Options", "nosniff");
+        headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
+        if ("https".equalsIgnoreCase(
+                ex.getRequestHeaders().getFirst("X-Forwarded-Proto"))) {
+            headers.set("Strict-Transport-Security", "max-age=63072000");
+        }
 
         ex.sendResponseHeaders(status, bytes.length);
         try (OutputStream out = ex.getResponseBody()) {
             out.write(bytes);
         }
+    }
+
+    static Account findAccount(String username) throws SQLException {
+        try (Connection con = connect();
+             PreparedStatement ps = con.prepareStatement(
+                 "SELECT username, password_salt, password_hash FROM auth_users WHERE username=?")) {
+            ps.setString(1, username);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? new Account(
+                    rs.getString("username"),
+                    rs.getString("password_salt"),
+                    rs.getString("password_hash")
+                ) : null;
+            }
+        }
+    }
+
+    static void handleAuth(HttpExchange ex, String[] parts, String method)
+            throws IOException, SQLException, GeneralSecurityException {
+        if (parts.length != 2) {
+            send(ex, 404, "{\"error\":\"Not found\"}", "application/json");
+            return;
+        }
+
+        String action = parts[1];
+        if ("status".equals(action) && "GET".equals(method)) {
+            String username = authenticatedUsername(ex);
+            Map<String, Object> result = new LinkedHashMap<>();
+            result.put("setupRequired", !adminAccountExists());
+            result.put("authenticated", username != null);
+            if (username != null) result.put("username", username);
+            send(ex, 200, json(result), "application/json");
+            return;
+        }
+
+        if (!"POST".equals(method)) {
+            send(ex, 405, "{\"error\":\"Method not allowed\"}",
+                "application/json");
+            return;
+        }
+
+        if ("logout".equals(action)) {
+            revokeSession(ex);
+            send(ex, 200, "{\"success\":true}", "application/json");
+            return;
+        }
+
+        Map<String, String> data = readForm(ex);
+        String username = data.getOrDefault("username", "").trim();
+        String password = data.getOrDefault("password", "");
+        if (!username.matches("[A-Za-z0-9._@+-]{3,100}")
+                || password.length() < 12 || password.length() > 128) {
+            send(ex, 400,
+                "{\"error\":\"Enter a valid username and a password between 12 and 128 characters.\"}",
+                "application/json");
+            return;
+        }
+
+        if ("setup".equals(action)) {
+            if (!password.equals(data.getOrDefault("confirm", ""))) {
+                send(ex, 400, "{\"error\":\"Passwords do not match.\"}",
+                    "application/json");
+                return;
+            }
+            byte[] salt = new byte[16];
+            SECURE_RANDOM.nextBytes(salt);
+            String saltText = Base64.getEncoder().encodeToString(salt);
+            String passwordHash = derivePasswordHash(password, salt);
+            try (Connection con = connect();
+                 PreparedStatement ps = con.prepareStatement(
+                     "INSERT INTO auth_users(id, username, password_salt, password_hash) VALUES(1,?,?,?)")) {
+                ps.setString(1, username);
+                ps.setString(2, saltText);
+                ps.setString(3, passwordHash);
+                ps.executeUpdate();
+            } catch (SQLException e) {
+                if (e.getErrorCode() == 19 || (e.getMessage() != null
+                        && e.getMessage().toLowerCase(Locale.ROOT).contains("constraint"))) {
+                    send(ex, 409,
+                        "{\"error\":\"Admin setup has already been completed. Please sign in.\"}",
+                        "application/json");
+                    return;
+                }
+                throw e;
+            }
+            createSession(ex, username);
+            LOGIN_ATTEMPTS.remove(clientKey(ex));
+            send(ex, 201, json(Map.of("success", true, "username", username)),
+                "application/json");
+            return;
+        }
+
+        if ("login".equals(action)) {
+            String client = clientKey(ex);
+            if (isLoginBlocked(client)) {
+                send(ex, 429,
+                    "{\"error\":\"Too many sign-in attempts. Try again in 15 minutes.\"}",
+                    "application/json");
+                return;
+            }
+            Account account = findAccount(username);
+            String salt = account == null
+                ? Base64.getEncoder().encodeToString(new byte[16])
+                : account.salt;
+            String expected = account == null
+                ? Base64.getEncoder().encodeToString(new byte[32])
+                : account.passwordHash;
+            boolean validPassword = passwordMatches(password, salt, expected);
+            if (account == null || !validPassword) {
+                noteFailedLogin(client);
+                send(ex, 401,
+                    "{\"error\":\"Incorrect username or password.\"}",
+                    "application/json");
+                return;
+            }
+            createSession(ex, account.username);
+            LOGIN_ATTEMPTS.remove(client);
+            send(ex, 200,
+                json(Map.of("success", true, "username", account.username)),
+                "application/json");
+            return;
+        }
+
+        send(ex, 404, "{\"error\":\"Not found\"}", "application/json");
     }
 
     static void handleAPI(HttpExchange ex) throws IOException {
@@ -406,6 +733,29 @@ public class AgriSense {
             String[] parts = apiPath.split("/");
             String module = parts[0];
             String method = ex.getRequestMethod();
+
+            if (isCrossSiteRequest(ex)) {
+                send(ex, 403, "{\"error\":\"Cross-site request blocked\"}",
+                    "application/json");
+                return;
+            }
+
+            if ("auth".equals(module)) {
+                handleAuth(ex, parts, method);
+                return;
+            }
+
+            if (!"GET".equals(method) && !"POST".equals(method)) {
+                send(ex, 405, "{\"error\":\"Method not allowed\"}",
+                    "application/json");
+                return;
+            }
+
+            if (authenticatedUsername(ex) == null) {
+                send(ex, 401, "{\"error\":\"Authentication required\"}",
+                    "application/json");
+                return;
+            }
 
             if ("dashboard".equals(module) && "GET".equals(method)) {
                 send(ex, 200, json(getDashboard()), "application/json");
@@ -422,12 +772,9 @@ public class AgriSense {
 
             if ("GET".equals(method)) {
                 send(ex, 200, json(getRecords(module)), "application/json");
-            } else if ("POST".equals(method)) {
+            } else {
                 addRecord(module, readForm(ex));
                 send(ex, 201, "{\"success\":true}", "application/json");
-            } else {
-                send(ex, 405, "{\"error\":\"Method not allowed\"}",
-                    "application/json");
             }
 
         } catch (IllegalArgumentException e) {
@@ -486,11 +833,66 @@ public class AgriSense {
         .sidebar details a{padding-left:24px}.sidebar summary{cursor:pointer;padding:13px;color:#16833e;font-weight:bold}
         .weatherResult{white-space:pre-line;line-height:1.7}
         footer{text-align:center;color:#87958b;padding:20px}
+        [hidden]{display:none!important}
+        .auth-screen{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;background:linear-gradient(145deg,#e8f6eb,#f1f5f2 55%,#e3f2e7)}
+        .auth-card{width:min(100%,440px);padding:28px 32px;background:#fff;border:1px solid #e1ebe3;border-radius:18px;box-shadow:0 18px 48px #203c2917}
+        .auth-brand{display:flex;align-items:center;gap:10px;margin-bottom:19px;color:#168b45;font-size:25px;font-weight:700}
+        .auth-mark{display:grid;place-items:center;width:42px;height:42px;border-radius:13px;background:#e8f6eb;font-size:21px}
+        .auth-eyebrow{margin:0 0 9px;color:#168b45;font-size:11px;font-weight:700;letter-spacing:.12em}
+        .auth-card h1{margin:0 0 10px;color:#26372b;font-size:26px;line-height:1.2}
+        .auth-copy{margin:0;color:#718078;line-height:1.6}
+        .auth-card form{display:grid;grid-template-columns:1fr;gap:12px;margin:18px 0 0}
+        .auth-field{display:grid;gap:7px;color:#39483d;font-size:13px;font-weight:600}
+        .auth-hint{color:#819087;font-size:12px;font-weight:400}
+        .auth-field input{width:100%;min-width:0;padding:12px 13px;border:1px solid #dce5df;border-radius:8px;font:inherit;font-weight:400;outline:none}
+        .auth-field input:focus{border-color:#168b45;box-shadow:0 0 0 3px #168b4520}
+        .auth-card button{width:100%;margin-top:5px;padding:13px;font-weight:700}
+        .auth-card button:disabled{cursor:wait;opacity:.65}
+        .auth-status{min-height:20px;margin:18px 0 0;color:#16833e;font-size:13px;line-height:1.5}
+        .auth-status[data-error=true]{color:#b42318}
+        .auth-footer{margin:17px 0 0;padding-top:13px;border-top:1px solid #edf1ed;color:#87958b;font-size:12px;line-height:1.5}
+        .account-actions{display:flex;align-items:center;gap:12px}
+        .logout-button{padding:8px 12px;background:#eff6f0;color:#16833e;font-size:13px}
+        .logout-button:hover{background:#e1f1e4}
         @media(max-width:900px){.sidebar{width:180px}.main{margin-left:180px}.cards{grid-template-columns:repeat(2,1fr)}}
-        @media(max-width:600px){.sidebar{position:relative;width:100%;height:auto}.sidebar a{display:inline-block;padding:8px}.main{margin:0;padding:12px}.cards,.grid{grid-template-columns:1fr}header{font-size:12px}}
+        @media(max-width:600px){.sidebar{position:relative;width:100%;height:auto}.sidebar a{display:inline-block;padding:8px}.main{margin:0;padding:12px}.cards,.grid{grid-template-columns:1fr}header{font-size:12px}.auth-card{padding:28px 22px}.account-actions{gap:7px}}
+        @media(max-height:700px){.auth-screen{padding:12px}.auth-card{padding:22px 28px}.auth-brand{margin-bottom:14px}.auth-mark{width:36px;height:36px}.auth-card h1{font-size:24px}.auth-copy{line-height:1.4}.auth-card form{gap:9px;margin-top:14px}.auth-field{gap:5px}.auth-field input{padding:9px 12px}.auth-status{margin-top:12px}.auth-footer{margin-top:10px;padding-top:9px}}
         </style>
     </head>
     <body>
+    <div class="auth-screen" id="authScreen">
+        <main class="auth-card">
+            <div class="auth-brand"><span class="auth-mark" aria-hidden="true">A</span>AgriSense</div>
+            <p class="auth-eyebrow">FARM OPERATIONS PORTAL</p>
+            <h1 id="authTitle">Secure sign in</h1>
+            <p class="auth-copy" id="authCopy">Checking administrator account setup…</p>
+            <form id="setupPanel" hidden>
+                <label class="auth-field" for="setupUsername">Administrator username
+                    <input id="setupUsername" name="username" type="text" autocomplete="username" minlength="3" maxlength="100" required>
+                </label>
+                <label class="auth-field" for="setupPassword">Create password
+                    <input id="setupPassword" name="password" type="password" autocomplete="new-password" minlength="12" maxlength="128" aria-describedby="passwordHint" required>
+                    <span class="auth-hint" id="passwordHint">Use a password between 12 and 128 characters.</span>
+                </label>
+                <label class="auth-field" for="setupConfirm">Confirm password
+                    <input id="setupConfirm" name="confirm" type="password" autocomplete="new-password" minlength="12" maxlength="128" required>
+                </label>
+                <button type="submit">Create administrator account</button>
+            </form>
+            <form id="loginPanel" hidden>
+                <label class="auth-field" for="loginUsername">Username
+                    <input id="loginUsername" name="username" type="text" autocomplete="username" minlength="3" maxlength="100" required>
+                </label>
+                <label class="auth-field" for="loginPassword">Password
+                    <input id="loginPassword" name="password" type="password" autocomplete="current-password" minlength="12" maxlength="128" required>
+                </label>
+                <button type="submit">Sign in</button>
+            </form>
+            <p class="auth-status" id="authStatus" role="status" aria-live="polite"></p>
+            <p class="auth-footer">Administrator access is protected. Passwords are stored as salted hashes and sessions expire automatically.</p>
+        </main>
+    </div>
+    <div id="appShell" hidden>
     <div class="sidebar">
         <div class="brand">🌱 AgriSense</div>
         <a href="#dashboard">▦ Dashboard</a>
@@ -513,7 +915,10 @@ public class AgriSense {
     <div class="main">
     <header>
         <b>AgriSense Digital Farming Assistant</b>
-        <span>👤 Farm Administrator</span>
+        <div class="account-actions">
+            <span>👤 <span id="headerAccount">Farm Administrator</span></span>
+            <button class="logout-button" id="logoutBtn" type="button">Log out</button>
+        </div>
     </header>
 
     <section id="dashboard" class="section">
@@ -591,6 +996,7 @@ public class AgriSense {
 
     <footer>AgriSense © 2026 | Digital Farming Assistant</footer>
     </div>
+    </div>
 
     <script>
     const config = {
@@ -642,6 +1048,106 @@ public class AgriSense {
     };
 
     let chart;
+    let appInitialized = false;
+
+    function setAuthMessage(message, isError = false) {
+      const status = document.getElementById("authStatus");
+      status.textContent = message;
+      status.dataset.error = String(isError);
+    }
+
+    function displayAuthForm(setupRequired) {
+      document.getElementById("authScreen").hidden = false;
+      document.getElementById("appShell").hidden = true;
+      document.getElementById("setupPanel").hidden = !setupRequired;
+      document.getElementById("loginPanel").hidden = setupRequired;
+      document.getElementById("authTitle").textContent = setupRequired
+        ? "Create your administrator account" : "Welcome back";
+      document.getElementById("authCopy").textContent = setupRequired
+        ? "Set up the administrator sign-in for this AgriSense workspace."
+        : "Sign in to securely manage your farm operations.";
+    }
+
+    function showApplication(username) {
+      document.getElementById("authScreen").hidden = true;
+      document.getElementById("appShell").hidden = false;
+      document.getElementById("headerAccount").textContent = username;
+      initializeApplication();
+    }
+
+    async function loadAuthState() {
+      try {
+        const response = await fetch("/api/auth/status", {
+          credentials: "same-origin",
+          cache: "no-store"
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || "Could not check account status.");
+        if (result.authenticated) {
+          showApplication(result.username);
+          return;
+        }
+        displayAuthForm(result.setupRequired);
+        setAuthMessage("");
+      } catch (error) {
+        displayAuthForm(false);
+        setAuthMessage("Could not reach AgriSense. Check that the app is running, then try again.", true);
+      }
+    }
+
+    async function submitAuth(event, action) {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const button = form.querySelector("button[type=submit]");
+      button.disabled = true;
+      setAuthMessage(action === "setup" ? "Creating your account…" : "Signing in…");
+
+      try {
+        const response = await fetch("/api/auth/" + action, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {"Content-Type": "application/x-www-form-urlencoded"},
+          body: new URLSearchParams(new FormData(form))
+        });
+        const result = await response.json();
+        if (!response.ok) {
+          if (response.status === 409 && action === "setup") {
+            await loadAuthState();
+            setAuthMessage(result.error, true);
+            return;
+          }
+          throw new Error(result.error || "Sign-in failed.");
+        }
+        form.reset();
+        setAuthMessage("");
+        showApplication(result.username);
+      } catch (error) {
+        setAuthMessage(error.message, true);
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    async function signOut() {
+      const button = document.getElementById("logoutBtn");
+      button.disabled = true;
+      try {
+        await fetch("/api/auth/logout", {
+          method: "POST",
+          credentials: "same-origin"
+        });
+      } finally {
+        button.disabled = false;
+        displayAuthForm(false);
+        setAuthMessage("You have been signed out.");
+        document.getElementById("loginPanel").reset();
+      }
+    }
+
+    document.getElementById("setupPanel")
+      .addEventListener("submit", event => submitAuth(event, "setup"));
+    document.getElementById("loginPanel")
+      .addEventListener("submit", event => submitAuth(event, "login"));
 
     function makeModules() {
       const root = document.getElementById("modules");
@@ -685,9 +1191,16 @@ public class AgriSense {
     }
 
     async function api(url, options = {}) {
-      const response = await fetch(url, options);
+      const response = await fetch(url, {
+        ...options,
+        credentials: "same-origin"
+      });
       const result = await response.json();
 
+      if (response.status === 401) {
+        displayAuthForm(false);
+        setAuthMessage("Your session expired. Sign in again.", true);
+      }
       if (!response.ok) {
         throw new Error(result.error || "Request failed");
       }
@@ -945,22 +1458,30 @@ public class AgriSense {
         const note=document.createElement("p");note.textContent="Weather-based preliminary shortlist, not planting advice. Humidity and daily rain are context only; they cannot establish seasonal water availability. Enter soil and irrigation details to refine results. Low scores indicate poor matches.";result.append(note);
 
     }
-    makeModules();
-    loadDashboard();
-    refreshFarms();
-    if (typeof L !== "undefined") {
-      farmMap = L.map("farmMap").setView([16.43,80.55],12);
-      L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",{maxZoom:19,attribution:"© OpenStreetMap contributors"}).addTo(farmMap);
-      farmMap.on("click", e => { el("farmLabel").value = ""; setLocation(e.latlng.lat,e.latlng.lng,"Manually selected field. Enter its village or landmark above."); });
-    } else el("farmMap").textContent = "Map unavailable. GPS and manual coordinates remain available.";
-    el("savedFarm").addEventListener("change", e => {
-      const o = e.target.selectedOptions[0];
-      if (!o.value) return;
-      el("farmLabel").value = o.dataset.label;
-      setLocation(Number(o.dataset.lat),Number(o.dataset.lon),"Saved farm selected.");
-    });
-    for (const id of ["latitude","longitude"]) el(id).addEventListener("input", () => {locationVersion++; weatherRequest++; clearWeather(); el("weatherResult").textContent="Coordinates changed. Refresh weather.";});
-    el("locationForm").addEventListener("submit",getWeather);
+    function initializeApplication() {
+      if (appInitialized) return;
+      appInitialized = true;
+      makeModules();
+      loadDashboard();
+      refreshFarms();
+      document.getElementById("logoutBtn")
+        .addEventListener("click", signOut);
+      if (typeof L !== "undefined") {
+        farmMap = L.map("farmMap").setView([16.43,80.55],12);
+        L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",{maxZoom:19,attribution:"© OpenStreetMap contributors"}).addTo(farmMap);
+        farmMap.on("click", e => { el("farmLabel").value = ""; setLocation(e.latlng.lat,e.latlng.lng,"Manually selected field. Enter its village or landmark above."); });
+      } else el("farmMap").textContent = "Map unavailable. GPS and manual coordinates remain available.";
+      el("savedFarm").addEventListener("change", e => {
+        const o = e.target.selectedOptions[0];
+        if (!o.value) return;
+        el("farmLabel").value = o.dataset.label;
+        setLocation(Number(o.dataset.lat),Number(o.dataset.lon),"Saved farm selected.");
+      });
+      for (const id of ["latitude","longitude"]) el(id).addEventListener("input", () => {locationVersion++; weatherRequest++; clearWeather(); el("weatherResult").textContent="Coordinates changed. Refresh weather.";});
+      el("locationForm").addEventListener("submit",getWeather);
+    }
+
+    loadAuthState();
     </script>
     </body>
     </html>
@@ -978,14 +1499,15 @@ public class AgriSense {
         server.createContext("/api/", AgriSense::handleAPI);
 
         server.createContext("/", exchange -> {
-            byte[] response = HTML.getBytes(StandardCharsets.UTF_8);
-            exchange.getResponseHeaders().set(
-                "Content-Type", "text/html; charset=UTF-8"
-            );
-            exchange.sendResponseHeaders(200, response.length);
-            try (OutputStream out = exchange.getResponseBody()) {
-                out.write(response);
+            if (!"GET".equals(exchange.getRequestMethod())) {
+                send(exchange, 405, "Method not allowed", "text/plain");
+                return;
             }
+            exchange.getResponseHeaders().set("X-Frame-Options", "SAMEORIGIN");
+            exchange.getResponseHeaders().set(
+                "Permissions-Policy", "geolocation=(self), camera=(), microphone=()"
+            );
+            send(exchange, 200, HTML, "text/html");
         });
 
         server.setExecutor(
